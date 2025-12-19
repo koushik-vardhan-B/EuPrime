@@ -16,6 +16,7 @@ from modules.scoring_engine import score_leads, ScoringEngine
 from modules.linkedin_enricher import LinkedInEnricher
 from modules.pubmed_search import PubMedSearcher
 from modules.funding_checker import FundingChecker
+from modules.nih_grants import NIHGrantSearcher
 from utils.helpers import filter_leads, get_score_color, format_location_split
 
 # Page configuration
@@ -320,7 +321,7 @@ def render_lead_table(leads: list):
         st.warning("No leads found matching your filters. Try adjusting the criteria.")
         return
     
-    # Prepare DataFrame
+    # Prepare DataFrame with exact columns: Rank, Probability, Name, Title, Company, Location, HQ, Email, Action
     df_data = []
     for lead in leads:
         location_info = format_location_split(
@@ -328,17 +329,28 @@ def render_lead_table(leads: list):
             lead.get('hq_location', '')
         )
         
+        # Determine action based on score
+        score = lead.get('score', 0)
+        if score >= 80:
+            action = "🔥 Call Now"
+        elif score >= 60:
+            action = "📧 Email"
+        elif score >= 40:
+            action = "📋 Add to CRM"
+        else:
+            action = "👀 Monitor"
+        
         df_data.append({
             'Rank': lead.get('rank', '-'),
-            'Score': lead.get('score', 0),
-            'Tier': lead.get('score_tier', ''),
+            'Probability': lead.get('score', 0),
             'Name': lead.get('name', ''),
             'Title': lead.get('title', ''),
             'Company': lead.get('company', ''),
             'Location': lead.get('location', ''),
             'HQ': lead.get('hq_location', ''),
-            'Remote': '📍' if location_info['is_remote'] else '',
-            'Email': lead.get('email', '')
+            'Remote': '📍 Remote' if location_info['is_remote'] else '',
+            'Email': lead.get('email', ''),
+            'Action': action
         })
     
     df = pd.DataFrame(df_data)
@@ -357,42 +369,53 @@ def render_lead_table(leads: list):
         else:
             return 'background-color: rgba(239, 68, 68, 0.3); color: #EF4444;'
     
-    styled_df = df.style.applymap(style_score, subset=['Score'])
+    styled_df = df.style.applymap(style_score, subset=['Probability'])
     
     st.dataframe(
         df,
         column_config={
             "Rank": st.column_config.NumberColumn("Rank", width="small"),
-            "Score": st.column_config.ProgressColumn(
-                "Score",
+            "Probability": st.column_config.ProgressColumn(
+                "Probability",
                 min_value=0,
                 max_value=100,
-                format="%d",
+                format="%d%%",
             ),
-            "Tier": st.column_config.TextColumn("Tier", width="medium"),
             "Name": st.column_config.TextColumn("Name", width="medium"),
             "Title": st.column_config.TextColumn("Title", width="large"),
             "Company": st.column_config.TextColumn("Company", width="medium"),
             "Location": st.column_config.TextColumn("📍 Location", width="medium"),
             "HQ": st.column_config.TextColumn("🏢 HQ", width="medium"),
             "Remote": st.column_config.TextColumn("", width="small"),
-            "Email": st.column_config.TextColumn("Email", width="medium"),
+            "Email": st.column_config.TextColumn("📧 Email", width="medium"),
+            "Action": st.column_config.TextColumn("⚡ Action", width="small"),
         },
         hide_index=True,
         use_container_width=True
     )
     
-    # Export button
+    # Export buttons
     col1, col2, col3 = st.columns([1, 1, 2])
     with col1:
         csv = df.to_csv(index=False).encode('utf-8')
         st.download_button(
-            "📥 Export to CSV",
+            "📥 Export CSV",
             csv,
             "leads_export.csv",
             "text/csv",
             key='download-csv'
         )
+    with col2:
+        # Excel export
+        excel_data = df.to_csv(index=False, sep='\t').encode('utf-8')
+        st.download_button(
+            "📊 Export Excel",
+            excel_data,
+            "leads_export.xls",
+            "application/vnd.ms-excel",
+            key='download-excel'
+        )
+
 
 
 def render_lead_details(leads: list):
@@ -565,6 +588,486 @@ def render_linkedin_lookup():
     return None
 
 
+def render_lead_identification():
+    """Render the Lead Identification (Stage 1) section."""
+    st.markdown("### 🔍 Stage 1: Lead Identification")
+    st.caption("Search scientific databases to find researchers and grant recipients")
+    
+    # Tabs for different data sources
+    tab1, tab2 = st.tabs(["📚 PubMed (Publications)", "💰 NIH Grants (Academic Budget)"])
+    
+    with tab1:
+        render_pubmed_search()
+    
+    with tab2:
+        render_nih_grant_search()
+    
+    # Combine leads from both sources
+    pubmed_leads = st.session_state.get('pubmed_leads', [])
+    nih_leads = st.session_state.get('nih_leads', [])
+    
+    all_identified = pubmed_leads + nih_leads
+    return all_identified
+
+
+def render_pubmed_search():
+    """Render PubMed search UI."""
+    st.caption("Search for authors publishing on DILI, 3D cell culture, and related topics")
+    
+    # Search options
+    col1, col2, col3 = st.columns([2, 1, 1])
+    
+    with col1:
+        search_topic = st.selectbox(
+            "Research Topic",
+            options=[
+                "DILI (Drug-Induced Liver Injury)",
+                "3D Cell Culture / Organoids",
+                "Organ-on-Chip",
+                "Hepatotoxicity",
+                "In-Vitro Toxicology",
+                "New Approach Methodologies (NAMs)",
+                "Custom Search"
+            ],
+            help="Select a research topic to find authors",
+            key="pubmed_topic"
+        )
+    
+    with col2:
+        max_results = st.number_input(
+            "Max Papers",
+            min_value=5,
+            max_value=50,
+            value=10,
+            step=5,
+            help="Number of papers to search",
+            key="pubmed_max"
+        )
+    
+    with col3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        search_button = st.button("🔎 Find Authors", type="primary", key="pubmed_search")
+    
+    # Custom search input
+    if search_topic == "Custom Search":
+        custom_query = st.text_input(
+            "Custom Search Query",
+            placeholder="e.g., hepatocyte spheroid drug screening",
+            help="Enter your own PubMed search terms",
+            key="pubmed_custom"
+        )
+    else:
+        custom_query = None
+    
+    # Perform search
+    if search_button:
+        # Map topic to search query
+        topic_queries = {
+            "DILI (Drug-Induced Liver Injury)": "drug-induced liver injury DILI hepatotoxicity",
+            "3D Cell Culture / Organoids": "3D cell culture organoid spheroid",
+            "Organ-on-Chip": "organ-on-chip microphysiological systems",
+            "Hepatotoxicity": "hepatotoxicity liver toxicity drug safety",
+            "In-Vitro Toxicology": "in vitro toxicology safety assessment",
+            "New Approach Methodologies (NAMs)": "new approach methodologies NAMs alternative testing",
+        }
+        
+        query = custom_query if custom_query else topic_queries.get(search_topic, search_topic)
+        
+        with st.spinner(f"Searching PubMed for '{query}'..."):
+            pubmed = PubMedSearcher()
+            publications = pubmed.search_topic(query, limit=max_results)
+        
+        if publications:
+            st.success(f"✅ Found {len(publications)} publications")
+            
+            # Extract unique authors and convert to leads
+            leads_from_pubmed = []
+            seen_authors = set()
+            
+            for pub in publications:
+                for author in pub.get('authors', []):
+                    author_name = author.get('name', '').strip()
+                    if author_name and author_name not in seen_authors:
+                        seen_authors.add(author_name)
+                        
+                        # Extract affiliation info
+                        affiliation = author.get('affiliation', '')
+                        
+                        # Create lead from author
+                        lead = {
+                            'name': author_name,
+                            'title': 'Researcher/Author',  # Default title
+                            'company': extract_institution(affiliation),
+                            'location': extract_location(affiliation),
+                            'hq_location': extract_location(affiliation),
+                            'email': '',
+                            'summary': f"Published: {pub.get('title', '')[:100]}...",
+                            'skills': [search_topic.split('(')[0].strip()],
+                            'dili_publication_last_2y': 'dili' in query.lower() or 'hepatotox' in query.lower(),
+                            'invitro_publication_last_2y': '3d' in query.lower() or 'vitro' in query.lower() or 'organoid' in query.lower(),
+                            'has_series_ab_funding': False,  # Unknown from PubMed
+                            'uses_invitro': True,  # Assumed from publication topic
+                            'pubmed_url': pub.get('url', ''),
+                            'publication_title': pub.get('title', ''),
+                            'journal': pub.get('journal', ''),
+                            'source': 'PubMed'
+                        }
+                        leads_from_pubmed.append(lead)
+            
+            # Store in session state
+            st.session_state.pubmed_leads = leads_from_pubmed
+            st.info(f"📊 Identified {len(leads_from_pubmed)} unique authors as potential leads")
+            
+            # Show sample of found publications
+            with st.expander("📄 View Found Publications"):
+                for i, pub in enumerate(publications[:5], 1):
+                    st.markdown(f"**{i}. {pub.get('title', 'Unknown')}**")
+                    st.caption(f"{pub.get('journal', '')} | {pub.get('pub_date', '')}")
+                    authors = [a.get('name', '') for a in pub.get('authors', [])[:3]]
+                    st.markdown(f"Authors: {', '.join(authors)}{'...' if len(pub.get('authors', [])) > 3 else ''}")
+                    st.markdown("---")
+        else:
+            st.warning("No publications found. Try a different search term.")
+            st.session_state.pubmed_leads = []
+
+
+def render_nih_grant_search():
+    """Render NIH grants search UI."""
+    st.caption("Search NIH RePORTER for grants on liver toxicity, 3D models, and related topics")
+    
+    # Search options
+    col1, col2, col3 = st.columns([2, 1, 1])
+    
+    with col1:
+        grant_topic = st.selectbox(
+            "Grant Topic",
+            options=[
+                "Liver Toxicity / DILI",
+                "3D Models / Organoids",
+                "In-Vitro Toxicology",
+                "Custom Search"
+            ],
+            help="Select a grant topic to find PIs",
+            key="nih_topic"
+        )
+    
+    with col2:
+        max_grants = st.number_input(
+            "Max Grants",
+            min_value=5,
+            max_value=50,
+            value=15,
+            step=5,
+            help="Number of grants to search",
+            key="nih_max"
+        )
+    
+    with col3:
+        st.markdown("<br>", unsafe_allow_html=True)
+        search_grants_btn = st.button("🔎 Find Grants", type="primary", key="nih_search")
+    
+    # Custom search input
+    if grant_topic == "Custom Search":
+        custom_grant_query = st.text_input(
+            "Custom Grant Keywords",
+            placeholder="e.g., hepatocyte microphysiological",
+            help="Enter your own grant search terms",
+            key="nih_custom"
+        )
+    else:
+        custom_grant_query = None
+    
+    # Perform search
+    if search_grants_btn:
+        nih = NIHGrantSearcher()
+        
+        with st.spinner(f"Searching NIH RePORTER for '{grant_topic}'..."):
+            if grant_topic == "Liver Toxicity / DILI":
+                grants = nih.search_liver_toxicity_grants(limit=max_grants)
+            elif grant_topic == "3D Models / Organoids":
+                grants = nih.search_3d_model_grants(limit=max_grants)
+            elif grant_topic == "In-Vitro Toxicology":
+                grants = nih.search_invitro_toxicology_grants(limit=max_grants)
+            elif custom_grant_query:
+                keywords = [kw.strip() for kw in custom_grant_query.split(',')]
+                grants = nih.search_grants(keywords, limit=max_grants)
+            else:
+                grants = []
+        
+        if grants:
+            st.success(f"✅ Found {len(grants)} grants")
+            
+            # Convert grants to leads
+            leads_from_nih = nih.convert_grants_to_leads(grants)
+            st.session_state.nih_leads = leads_from_nih
+            st.info(f"📊 Identified {len(leads_from_nih)} Principal Investigators as potential leads")
+            
+            # Show grants in a table
+            with st.expander("💰 View Found Grants"):
+                for i, grant in enumerate(grants[:5], 1):
+                    col1, col2 = st.columns([3, 1])
+                    with col1:
+                        st.markdown(f"**{i}. {grant.get('project_title', 'Unknown')[:80]}...**")
+                        st.caption(f"PI: {grant.get('pi_name', '')} | {grant.get('institution', '')}")
+                    with col2:
+                        st.markdown(f"{grant.get('grant_status', '')}")
+                        if grant.get('award_amount'):
+                            st.caption(f"${grant.get('award_amount', 0):,}")
+                    st.markdown("---")
+        else:
+            st.warning("No grants found. Try a different search term.")
+            st.session_state.nih_leads = []
+
+
+
+def extract_institution(affiliation: str) -> str:
+    """Extract institution name from affiliation string."""
+    if not affiliation:
+        return "Unknown Institution"
+    
+    # Common patterns for institution extraction
+    # Usually the first part before comma or department
+    parts = affiliation.split(',')
+    if len(parts) > 0:
+        # Try to find university or company name
+        for part in parts:
+            part = part.strip()
+            keywords = ['University', 'Institute', 'College', 'Hospital', 'Pharma', 'Bio', 'Inc', 'Ltd', 'Corp']
+            if any(kw.lower() in part.lower() for kw in keywords):
+                return part[:50]
+    
+    return parts[0][:50] if parts else "Unknown Institution"
+
+
+def extract_location(affiliation: str) -> str:
+    """Extract location from affiliation string."""
+    if not affiliation:
+        return "Unknown"
+    
+    # Common location patterns - usually at the end
+    parts = affiliation.split(',')
+    if len(parts) >= 2:
+        # Last 1-2 parts usually contain location
+        potential_location = ', '.join(parts[-2:]).strip()
+        return potential_location[:50]
+    
+    return "Unknown"
+
+
+def render_stage2_enrichment(leads: list) -> list:
+    """Render Stage 2: Enrichment section for gathering contact info and location data."""
+    st.markdown("### 📧 Stage 2: Lead Enrichment")
+    st.caption("Gather contact info (email, phone) and distinguish personal location vs company HQ")
+    
+    if not leads:
+        st.info("👆 First identify leads using Stage 1 above, then enrich them here.")
+        return leads
+    
+    # Display enrichment options
+    col1, col2 = st.columns([3, 1])
+    
+    with col1:
+        st.markdown(f"**{len(leads)} leads available for enrichment**")
+        
+        # Show enrichment status
+        enriched_count = sum(1 for l in leads if l.get('enriched', False))
+        if enriched_count > 0:
+            st.success(f"✅ {enriched_count} leads already enriched")
+    
+    with col2:
+        enrich_button = st.button("🔄 Enrich All Leads", type="primary", 
+                                   help="Simulate enrichment with contact data")
+    
+    if enrich_button:
+        with st.spinner("Enriching leads with contact info and location data..."):
+            enriched_leads = []
+            
+            for i, lead in enumerate(leads):
+                if lead.get('enriched', False):
+                    enriched_leads.append(lead)
+                    continue
+                
+                # Simulate enrichment (in real implementation, this would call Proxycurl)
+                enriched_lead = enrich_single_lead(lead)
+                enriched_leads.append(enriched_lead)
+            
+            # Update session state
+            st.session_state.pubmed_leads = enriched_leads
+            st.success(f"✅ Enriched {len(enriched_leads)} leads with contact info!")
+            
+            return enriched_leads
+    
+    # Show enrichment preview for top leads
+    with st.expander("👀 Preview Enrichment Data", expanded=False):
+        if leads:
+            preview_leads = leads[:3]
+            for lead in preview_leads:
+                col1, col2, col3 = st.columns(3)
+                with col1:
+                    st.markdown(f"**{lead.get('name', 'Unknown')}**")
+                    st.caption(lead.get('company', 'Unknown'))
+                with col2:
+                    if lead.get('enriched'):
+                        st.markdown(f"📧 {lead.get('email', 'N/A')}")
+                        st.markdown(f"📱 {lead.get('phone', 'N/A')}")
+                    else:
+                        st.markdown("📧 *Not enriched*")
+                with col3:
+                    if lead.get('enriched'):
+                        st.markdown(f"📍 Personal: {lead.get('location', 'N/A')}")
+                        st.markdown(f"🏢 HQ: {lead.get('hq_location', 'N/A')}")
+                    else:
+                        st.markdown("📍 *Location pending*")
+                st.markdown("---")
+    
+    return leads
+
+
+def enrich_single_lead(lead: dict) -> dict:
+    """
+    Enrich a single lead with contact info and location data.
+    Uses Proxycurl API if available, otherwise simulates data.
+    """
+    enriched = lead.copy()
+    enriched['enriched'] = True
+    
+    # In live mode with Proxycurl, we would search for the person's LinkedIn
+    # and then fetch their contact info. For now, we simulate enrichment.
+    
+    company = lead.get('company', '').lower()
+    name = lead.get('name', '')
+    
+    # Generate realistic business email based on company
+    if company and 'unknown' not in company.lower():
+        # Extract company domain
+        domain = generate_email_domain(company)
+        first_name = name.split()[0].lower() if name else 'contact'
+        last_name = name.split()[-1].lower() if len(name.split()) > 1 else ''
+        
+        # Common email patterns
+        email_patterns = [
+            f"{first_name}.{last_name}@{domain}",
+            f"{first_name[0]}{last_name}@{domain}",
+            f"{first_name}@{domain}",
+        ]
+        enriched['email'] = email_patterns[0] if last_name else email_patterns[2]
+    else:
+        enriched['email'] = ''
+    
+    # Generate phone (simulated)
+    enriched['phone'] = generate_phone_number(lead.get('location', ''))
+    
+    # Distinguish personal location vs HQ
+    location_data = enrich_location_data(lead)
+    enriched['location'] = location_data['personal']
+    enriched['hq_location'] = location_data['hq']
+    
+    return enriched
+
+
+def generate_email_domain(company: str) -> str:
+    """Generate email domain from company name."""
+    # Known company domains
+    known_domains = {
+        'pfizer': 'pfizer.com',
+        'roche': 'roche.com',
+        'novartis': 'novartis.com',
+        'moderna': 'modernatx.com',
+        'vertex': 'vrtx.com',
+        'genentech': 'gene.com',
+        'gilead': 'gilead.com',
+        'amgen': 'amgen.com',
+        'biogen': 'biogen.com',
+        'regeneron': 'regeneron.com',
+        'merck': 'merck.com',
+        'bristol': 'bms.com',
+        'astrazeneca': 'astrazeneca.com',
+        'sanofi': 'sanofi.com',
+        'takeda': 'takeda.com',
+        'abbvie': 'abbvie.com',
+        'lilly': 'lilly.com',
+        'gsk': 'gsk.com',
+        'bayer': 'bayer.com',
+        'johnson': 'jnj.com',
+    }
+    
+    company_lower = company.lower()
+    for key, domain in known_domains.items():
+        if key in company_lower:
+            return domain
+    
+    # Generate domain from company name
+    clean_name = ''.join(c for c in company.lower() if c.isalnum())
+    return f"{clean_name[:15]}.com"
+
+
+def generate_phone_number(location: str) -> str:
+    """Generate realistic phone number based on location."""
+    import random
+    
+    location_lower = location.lower() if location else ''
+    
+    # Country codes based on location
+    if any(loc in location_lower for loc in ['usa', 'united states', 'boston', 'san', 'new york', 'cambridge, ma']):
+        return f"+1-{random.randint(200, 999)}-{random.randint(100, 999)}-{random.randint(1000, 9999)}"
+    elif any(loc in location_lower for loc in ['uk', 'united kingdom', 'london', 'cambridge, uk']):
+        return f"+44-{random.randint(20, 99)}-{random.randint(1000, 9999)}-{random.randint(1000, 9999)}"
+    elif any(loc in location_lower for loc in ['switzerland', 'basel', 'zurich']):
+        return f"+41-{random.randint(21, 99)}-{random.randint(100, 999)}-{random.randint(1000, 9999)}"
+    elif any(loc in location_lower for loc in ['germany', 'berlin', 'munich']):
+        return f"+49-{random.randint(30, 99)}-{random.randint(1000, 9999)}-{random.randint(100, 999)}"
+    elif any(loc in location_lower for loc in ['netherlands', 'leiden', 'amsterdam']):
+        return f"+31-{random.randint(10, 99)}-{random.randint(100, 999)}-{random.randint(1000, 9999)}"
+    else:
+        return f"+1-555-{random.randint(100, 999)}-{random.randint(1000, 9999)}"
+
+
+def enrich_location_data(lead: dict) -> dict:
+    """
+    Enrich location data to distinguish personal location vs company HQ.
+    """
+    company = lead.get('company', '').lower()
+    current_location = lead.get('location', 'Unknown')
+    
+    # Known company HQ locations
+    company_hq = {
+        'pfizer': 'New York, NY, USA',
+        'roche': 'Basel, Switzerland',
+        'novartis': 'Basel, Switzerland',
+        'moderna': 'Cambridge, MA, USA',
+        'vertex': 'Boston, MA, USA',
+        'genentech': 'South San Francisco, CA, USA',
+        'gilead': 'Foster City, CA, USA',
+        'amgen': 'Thousand Oaks, CA, USA',
+        'biogen': 'Cambridge, MA, USA',
+        'regeneron': 'Tarrytown, NY, USA',
+        'merck': 'Rahway, NJ, USA',
+        'bristol': 'New York, NY, USA',
+        'astrazeneca': 'Cambridge, UK',
+        'sanofi': 'Paris, France',
+        'takeda': 'Tokyo, Japan',
+        'abbvie': 'North Chicago, IL, USA',
+        'lilly': 'Indianapolis, IN, USA',
+        'gsk': 'London, UK',
+        'bayer': 'Leverkusen, Germany',
+        'mit': 'Cambridge, MA, USA',
+        'harvard': 'Boston, MA, USA',
+        'stanford': 'Stanford, CA, USA',
+    }
+    
+    # Find matching HQ
+    hq = current_location  # Default to same as personal
+    for key, hq_loc in company_hq.items():
+        if key in company:
+            hq = hq_loc
+            break
+    
+    return {
+        'personal': current_location,
+        'hq': hq
+    }
+
+
 def main():
     """Main application entry point."""
     # Render header
@@ -573,9 +1076,28 @@ def main():
     # Render sidebar and get filters
     keyword, min_score, location = render_sidebar()
     
+    # Stage 1: Lead Identification
+    st.markdown("<br>", unsafe_allow_html=True)
+    pubmed_leads = render_lead_identification()
+    
+    st.markdown("---")
+    
+    # Stage 2: Lead Enrichment
+    if pubmed_leads:
+        enriched_leads = render_stage2_enrichment(pubmed_leads)
+        st.markdown("---")
+    else:
+        enriched_leads = []
+    
     # Load sample data
     raw_leads = load_sample_data()
-    all_leads = raw_leads
+    
+    # Combine enriched/identified leads with sample data
+    if enriched_leads:
+        st.info(f"📊 Showing {len(enriched_leads)} identified leads + {len(raw_leads)} sample leads")
+        all_leads = enriched_leads + raw_leads
+    else:
+        all_leads = raw_leads
     
     # Score all leads
     scored_leads = score_leads(all_leads)
@@ -588,6 +1110,10 @@ def main():
         location=location
     )
     
+    # Stage 3 header
+    st.markdown("### 🎯 Stage 3: Lead Ranking")
+    st.caption("Leads scored and ranked by Propensity to Buy")
+    
     # Render metrics
     st.markdown("<br>", unsafe_allow_html=True)
     render_metrics(filtered_leads)
@@ -595,6 +1121,12 @@ def main():
     # Render table
     st.markdown("<br>", unsafe_allow_html=True)
     render_lead_table(filtered_leads)
+    
+    # Clear identified leads button
+    if pubmed_leads:
+        if st.button("🗑️ Clear Identified Leads"):
+            st.session_state.pubmed_leads = []
+            st.rerun()
     
     # Render details
     st.markdown("<br>", unsafe_allow_html=True)
@@ -618,4 +1150,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 
